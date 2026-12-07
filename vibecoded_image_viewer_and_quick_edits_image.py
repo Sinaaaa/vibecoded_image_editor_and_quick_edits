@@ -6,7 +6,6 @@
 import math
 import os
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -2587,6 +2586,8 @@ class ImageViewer(QMainWindow):
 
     def trash_job(self, path, index):
         """Runs in a plain thread."""
+        import subprocess   # only needed here, so not imported at startup
+
         ok, err = True, ""
         try:
             result = subprocess.run(["gio", "trash", os.path.abspath(path)], capture_output=True, text=True)
