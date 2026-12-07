@@ -6,6 +6,7 @@
 import math
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -239,6 +240,14 @@ def render_region_rgba(pil_img, box, out_w, out_h):
 
 
 _extensions = None
+
+
+def lift_pixel_limit():
+    """Pillow warns (DecompressionBombWarning) above ~89 MP and refuses above ~179 MP by
+    default. That is a guard for untrusted web uploads; for a local viewer, 150 MP files
+    are normal, so the limit is switched off."""
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
 
 
 def register_optional_plugins():
@@ -933,6 +942,7 @@ class ImageViewer(QMainWindow):
     fit_ready = pyqtSignal(object)         # (token, w, h, rgba bytes / None), from pool threads
     request_sharpen = pyqtSignal(int, object, float, int, int)
     request_scan = pyqtSignal(int, str, str, object)
+    trash_done = pyqtSignal(str, int, bool, str)   # path, its old index, success, error text
 
     def __init__(self, initial_path=None):
         super().__init__()
@@ -974,6 +984,7 @@ class ImageViewer(QMainWindow):
         self.preview_none = set()   # paths that have no preview (small / not a JPEG)
         self.preview_wanted = set() # read by the pool threads: previews outside it are not worth decoding
         self.preview_cached.connect(self.on_preview_cached)
+        self.trash_done.connect(self.on_trash_done)
         self.fit_ready.connect(self.on_fit_ready)
 
         self.load_timer = QTimer(self)
@@ -1064,6 +1075,7 @@ class ImageViewer(QMainWindow):
         super().changeEvent(event)
 
     def setup_worker_threads(self):
+        lift_pixel_limit()
         self.main_worker_thread = QThread()
         self.main_worker = MainImageWorker()
         self.main_worker.moveToThread(self.main_worker_thread)
@@ -2526,46 +2538,86 @@ class ImageViewer(QMainWindow):
             return
 
         image_path = self.image_files[self.current_index]
-        
+        removed_index = self.current_index
+
         self.cancel_pending_actions()   # whatever was queued was meant for this picture
-        try:
-            self.base_image = None
-            self.current_pil_image = None
-            
-            if image_path in self.image_cache:
-                del self.image_cache[image_path]
-            self.forget_preview(image_path)
+        self.load_timer.stop()
 
-            import subprocess
+        # Stop every bit of work that is still going on for the doomed file right now, so
+        # the (single) decode thread is free for the next picture instead of finishing a
+        # 150 MP decode nobody wants: bumping the id makes the running decode abort.
+        self.request_counter += 1
+        if self.threads_initialized:
+            self.main_worker.latest_request_id = self.request_counter
+        self.base_image = None
+        self.current_pil_image = None
+        self.preview_image = None   # must not leak into the next load (it would suppress its quick preview)
+        self.image_cache.pop(image_path, None)
+        self.forget_preview(image_path)
+        self.preview_wanted.discard(image_path)
+        self.preload_queue = deque(p for p in self.preload_queue if p != image_path)
 
-            abs_path = os.path.abspath(image_path)
-            result = subprocess.run(["gio", "trash", abs_path], capture_output=True, text=True)
-            if result.returncode != 0:
-                raise RuntimeError(result.stderr.strip() or "gio trash failed")
+        del self.image_files[removed_index]
 
+        # The actual trashing happens in a thread: `gio trash` is a process spawn plus
+        # (across file systems) a copy, and the window must not freeze for it.
+        threading.Thread(target=self.trash_job, args=(image_path, removed_index), daemon=True).start()
+
+        if not self.image_files:
+            if self.slideshow_timer.isActive():
+                self.toggle_slideshow()
+            self.loading_image = False
+            self.current_index = -1
+            self.image_label.clear()
+            self.image_label.setText("Open an image to start")
+            self.update_image_display()
+            self.setWindowTitle("Vibe Images")
+            self.update_button_states()
             self.show_osd("Moved to trash", duration=1200)
+            return
 
-            del self.image_files[self.current_index]
+        if self.current_index >= len(self.image_files):
+            self.current_index = len(self.image_files) - 1
+        if self.slideshow_timer.isActive():
+            self.reset_slideshow_history()   # the indices in the old list have shifted
+        # Same path as pressing an arrow key: instant if fully cached, else the cached
+        # 1/8-size preview straight away, and the right preview / cache priorities.
+        self.trigger_navigation()
+        self.show_osd("Moved to trash", duration=1200)
 
-            if not self.image_files:
-                if self.slideshow_timer.isActive():
-                    self.toggle_slideshow()
-                self.loading_image = False
-                self.current_index = -1
-                self.image_label.clear()
-                self.image_label.setText("Open an image to start")
-                self.update_image_display()
-                self.setWindowTitle("Vibe Images")
-                self.update_button_states()
-            else:
-                if self.current_index >= len(self.image_files):
-                    self.current_index = len(self.image_files) - 1
-                if self.slideshow_timer.isActive():
-                    self.reset_slideshow_history()   # the indices in the old list have shifted
-                self.load_current_image()
-
+    def trash_job(self, path, index):
+        """Runs in a plain thread."""
+        ok, err = True, ""
+        try:
+            result = subprocess.run(["gio", "trash", os.path.abspath(path)], capture_output=True, text=True)
+            if result.returncode != 0:
+                ok, err = False, result.stderr.strip() or "gio trash failed"
         except Exception as e:
-            self.show_osd(f"Failed to trash:\n{str(e)}", duration=2500)
+            ok, err = False, str(e)
+        try:
+            self.trash_done.emit(path, index, ok, err)
+        except RuntimeError:
+            pass   # window already closed
+
+    @pyqtSlot(str, int, bool, str)
+    def on_trash_done(self, path, index, ok, err):
+        if ok:
+            return
+        # the file is still there: put it back in the list where it was
+        self.show_osd(f"Failed to trash:\n{err}", duration=2500)
+        if path in self.image_files or not os.path.exists(path):
+            return
+        current = self.image_files[self.current_index] if 0 <= self.current_index < len(self.image_files) else None
+        self.image_files.insert(min(index, len(self.image_files)), path)
+        if current is None:
+            self.current_index = self.image_files.index(path)
+            self.load_current_image()
+        else:
+            self.current_index = self.image_files.index(current)
+            if self.slideshow_timer.isActive():
+                self.reset_slideshow_history()
+            self.update_button_states()
+            self.schedule_previews()
 
     def show_previous_image(self):
         if not self.image_files:
