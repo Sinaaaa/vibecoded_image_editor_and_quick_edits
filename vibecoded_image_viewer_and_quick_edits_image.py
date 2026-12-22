@@ -2519,11 +2519,12 @@ class ImageViewer(QMainWindow):
         anchor, self.zoom_anchor = self.zoom_anchor, None
         places = []   # position of the picture's left / top edge inside the view
         if anchor is not None:
-            cursor, fraction, zooming_out = anchor
-            for at, f, length, room in zip(cursor, fraction, (target_w, target_h),
-                                           (view.width(), view.height())):
+            cursor, fraction, zooming_out = anchor   # no cursor: aim for the middle of the view
+            rooms = (view.width(), view.height())
+            for at, f, length, room in zip(cursor or [r / 2 for r in rooms], fraction,
+                                           (target_w, target_h), rooms):
                 place = round(at - f * length)
-                if zooming_out:   # stop at the picture's edges, centre it where it fits
+                if zooming_out:   # (and 1:1) stop at the picture's edges, centre it where it fits
                     place = (room - length) // 2 if length <= room else min(0, max(room - length, place))
                 places.append(place)
         elif shown == QSize(target_w, target_h):
@@ -2906,6 +2907,32 @@ class ImageViewer(QMainWindow):
             self.wheel_render_timer.stop()
             self.apply_wheel_zoom()
 
+    def make_zoom_anchor(self, cursor_pos, zooming_out):
+        """What a zoom step holds still: (view position, fraction of the picture, direction)."""
+        # zooming out ignores the mouse and works from the middle of the view
+        if zooming_out:
+            cursor_pos = self.scroll_area.viewport().rect().center()
+        point = self.image_label.to_fraction(cursor_pos - self.image_label.pos()) or (0.5, 0.5)
+        at = [cursor_pos.x(), cursor_pos.y()]
+        if not zooming_out:
+            # over a black bar: hold the nearest edge of the picture instead,
+            # so zooming in never makes a bar grow
+            size = self.image_label.displayed_size()
+            inside = [min(1.0, max(0.0, f)) for f in point]
+            at = [a + (i - f) * length for a, i, f, length in
+                  zip(at, inside, point, (size.width(), size.height()))]
+            point = inside
+        return at, point, zooming_out
+
+    def pointer_in_view(self):
+        """The mouse position in the view, or its middle if the mouse is elsewhere."""
+        viewport = self.scroll_area.viewport()
+        pos = viewport.mapFromGlobal(QCursor.pos())
+        # 2 px of slack: the last screen column can be reported just outside
+        if viewport.rect().adjusted(0, 0, 2, 2).contains(pos):
+            return pos
+        return viewport.rect().center()
+
     def zoom_at(self, angle_delta, cursor_pos):
         if not self.base_image or self.base_image.isNull():
             return
@@ -2942,21 +2969,7 @@ class ImageViewer(QMainWindow):
         if self.wheel_anchor is None:
             # the cursor position and what is under it, as a fraction of the picture
             # (outside 0..1 is background); a burst of steps shares it
-            # zooming out ignores the mouse and works from the middle of the view
-            zooming_out = angle_delta < 0
-            if zooming_out:
-                cursor_pos = self.scroll_area.viewport().rect().center()
-            point = self.image_label.to_fraction(cursor_pos - self.image_label.pos()) or (0.5, 0.5)
-            at = [cursor_pos.x(), cursor_pos.y()]
-            if not zooming_out:
-                # over a black bar: hold the nearest edge of the picture instead,
-                # so zooming in never makes a bar grow
-                size = self.image_label.displayed_size()
-                inside = [min(1.0, max(0.0, f)) for f in point]
-                at = [a + (i - f) * length for a, i, f, length in
-                      zip(at, inside, point, (size.width(), size.height()))]
-                point = inside
-            self.wheel_anchor = (at, point, zooming_out)
+            self.wheel_anchor = self.make_zoom_anchor(cursor_pos, angle_delta < 0)
 
         self.smooth_zoom_timer.stop()
         if not self.wheel_render_timer.isActive():
@@ -2979,8 +2992,10 @@ class ImageViewer(QMainWindow):
             self.update_image_display(smooth=True)
             self.image_label.update()
 
-    def reset_to_actual_size_or_fit(self):
-        if self.defer_action(self.reset_to_actual_size_or_fit, "1:1 / fit"):
+    def reset_to_actual_size_or_fit(self, cursor_pos=None):
+        if cursor_pos is None:
+            cursor_pos = self.pointer_in_view()   # where it was at the key press
+        if self.defer_action(lambda: self.reset_to_actual_size_or_fit(cursor_pos), "1:1 / fit"):
             return
         if not self.base_image or self.base_image.isNull():
             return
@@ -2992,20 +3007,16 @@ class ImageViewer(QMainWindow):
             self.show_osd("Fit to Screen", duration=1000)
             return
 
+        # the spot under the mouse goes to the middle of the view, clamped to the edges
+        self.wheel_render_timer.stop()
+        self.smooth_zoom_timer.stop()
+        self.apply_wheel_zoom()   # render any wheel step still pending first
+        point = self.image_label.to_fraction(cursor_pos - self.image_label.pos()) or (0.5, 0.5)
+        self.zoom_anchor = (None, [min(1.0, max(0.0, f)) for f in point], True)
         self.is_custom_zoom = True
         self.zoom_factor = 1.0
-
         self.update_image_display(smooth=True)
 
-        h_bar = self.scroll_area.horizontalScrollBar()
-        v_bar = self.scroll_area.verticalScrollBar()
-        
-        self.scroll_area.viewport().update()
-        QApplication.processEvents()
-
-        h_bar.setValue((h_bar.minimum() + h_bar.maximum()) // 2)
-        v_bar.setValue((v_bar.minimum() + v_bar.maximum()) // 2)
-        
         self.show_osd("1:1 Actual Size", duration=1000)
 
     def resizeEvent(self, event):
