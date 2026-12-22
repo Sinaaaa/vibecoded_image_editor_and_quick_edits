@@ -1058,6 +1058,7 @@ class ImageViewer(QMainWindow):
         self.sharpen_source = None
 
         self._was_fullscreen = False
+        self.zoom_anchor = None   # where the next zoomed redraw must put the picture
         self.edge_drag = None   # (scrollbar, grab offset) while a thumb is dragged by edge_scroll_event
 
         self.init_ui()
@@ -1952,6 +1953,7 @@ class ImageViewer(QMainWindow):
         ).copy()
 
         self.base_image = qimage
+        self.leave_zoom()
         self.update_image_display(smooth=True)
         self.show_osd("image Minified to 1080p", duration=1500)
 
@@ -2435,9 +2437,12 @@ class ImageViewer(QMainWindow):
 
     def redraw_image(self, smooth):
         self.fit_token += 1   # any background smoothing started earlier is now outdated
+        if self.preview_image is not None or not self.base_image or self.base_image.isNull() \
+                or not self.is_custom_zoom:
+            self.set_scrollbar_policy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         if self.preview_image is not None:
             # full image still decoding: fit the quick preview into the window (it is small)
-            viewport_size = self.scroll_area.viewport().size()
+            viewport_size = self.scroll_area.maximumViewportSize()
             self.image_label.resize(viewport_size)
             self.image_label.clear_virtual()
             self.image_label.setPixmap(QPixmap.fromImage(self.preview_image.scaled(
@@ -2450,13 +2455,13 @@ class ImageViewer(QMainWindow):
             # placeholder / error text: let the label fill the viewport so the
             # centered text is never clipped to a stale, too-small label size
             self.image_label.clear_virtual()
-            self.image_label.resize(self.scroll_area.viewport().size())
+            self.image_label.resize(self.scroll_area.maximumViewportSize())
             return
 
         # base_image is a QImage: scaling it directly avoids converting the full-size
         # picture into a QPixmap (a big copy on the GUI thread) on every image change.
         transform_mode = Qt.TransformationMode.SmoothTransformation if smooth else Qt.TransformationMode.FastTransformation
-        viewport_size = self.scroll_area.viewport().size()
+        viewport_size = self.scroll_area.maximumViewportSize()
 
         pil = self.current_pil_image
         if pil is not None and (pil.mode not in RENDER_MODES
@@ -2492,10 +2497,56 @@ class ImageViewer(QMainWindow):
 
             # zoomed view: no full-size scaled copy / pixmap, the canvas paints just
             # the exposed part from base_image (see ImageCanvas.paint_virtual)
-            label_w = max(viewport_size.width(), target_w)
-            label_h = max(viewport_size.height(), target_h)
-            self.image_label.resize(label_w, label_h)
+            # scrollbars only for the sides where the picture is larger than the view
+            area = self.scroll_area
+            full = area.size()
+            bar_w = area.verticalScrollBar().sizeHint().width()
+            bar_h = area.horizontalScrollBar().sizeHint().height()
+            need_h = target_w > full.width()
+            need_v = target_h > full.height() - (bar_h if need_h else 0)
+            need_h = target_w > full.width() - (bar_w if need_v else 0)
+            off, on = Qt.ScrollBarPolicy.ScrollBarAlwaysOff, Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+            area.setHorizontalScrollBarPolicy(on if need_h else off)
+            area.setVerticalScrollBarPolicy(on if need_v else off)
+            view = area.viewport().size()
+            self.place_zoomed_picture(target_w, target_h, view)
             self.image_label.set_virtual(self.base_image, QSize(target_w, target_h), smooth, pil)
+
+    def place_zoomed_picture(self, target_w, target_h, view):
+        """Size the canvas and scroll it so the zoomed picture lands where it belongs."""
+        canvas = self.image_label
+        shown = canvas.displayed_size()
+        anchor, self.zoom_anchor = self.zoom_anchor, None
+        places = []   # position of the picture's left / top edge inside the view
+        if anchor is not None:
+            cursor, fraction, zooming_out = anchor
+            for at, f, length, room in zip(cursor, fraction, (target_w, target_h),
+                                           (view.width(), view.height())):
+                place = round(at - f * length)
+                if zooming_out:   # stop at the picture's edges, centre it where it fits
+                    place = (room - length) // 2 if length <= room else min(0, max(room - length, place))
+                places.append(place)
+        elif shown == QSize(target_w, target_h):
+            # plain redraw (smoothing, window resize): leave the picture where it is
+            ox, oy = canvas.picture_origin(shown)
+            places = [canvas.x() + ox, canvas.y() + oy]
+        else:
+            places = [(view.width() - target_w) // 2, (view.height() - target_h) // 2]
+
+        # pad with just enough background to be able to scroll to that position
+        pads = [max(0, place, room - length - place) for place, length, room in zip(
+            places, (target_w, target_h), (view.width(), view.height()))]
+        canvas.resize(target_w + 2 * pads[0], target_h + 2 * pads[1])
+        for bar, pad, place, length, room in zip(
+                (self.scroll_area.horizontalScrollBar(), self.scroll_area.verticalScrollBar()),
+                pads, places, (target_w, target_h), (view.width(), view.height())):
+            bar.setPageStep(room)
+            bar.setRange(0, length + 2 * pad - room)
+            bar.setValue(pad - place)
+
+    def set_scrollbar_policy(self, policy):
+        self.scroll_area.setHorizontalScrollBarPolicy(policy)
+        self.scroll_area.setVerticalScrollBarPolicy(policy)
 
     def fit_job(self, token, pil, out_w, out_h):
         """Smooth fit-to-window version of a huge image, split into horizontal bands that
@@ -2600,8 +2651,15 @@ class ImageViewer(QMainWindow):
         ).copy()
 
         self.base_image = qimage
+        self.leave_zoom()   # the old scroll position means nothing for the new picture
         self.update_image_display(smooth=True)
         self.show_osd("Cropped in memory (Click Save to write)", duration=1500)
+
+    def leave_zoom(self):
+        """Back to fit-to-screen for the next redraw (used when the picture changes shape)."""
+        self.is_custom_zoom = False
+        self.zoom_factor = 1.0
+        self.wheel_anchor = None
 
     def crop_from_fractions(self, fractions):
         size = self.image_label.displayed_size()
@@ -2641,6 +2699,7 @@ class ImageViewer(QMainWindow):
         if self.current_pil_image:
             self.rotation_angle = (self.rotation_angle - 90) % 360
             self.image_label.clear_selection()
+            self.leave_zoom()
             self.trigger_worker()
 
     def rotate_right(self):
@@ -2651,6 +2710,7 @@ class ImageViewer(QMainWindow):
         if self.current_pil_image:
             self.rotation_angle = (self.rotation_angle + 90) % 360
             self.image_label.clear_selection()
+            self.leave_zoom()
             self.trigger_worker()
 
     def save_image(self):
@@ -2819,7 +2879,7 @@ class ImageViewer(QMainWindow):
         angle_delta = event.angleDelta().y()
         if angle_delta == 0:
             return
-        cursor_pos = event.position().toPoint()
+        cursor_pos = self.scroll_area.viewport().mapFromGlobal(event.globalPosition().toPoint())
         if self.queue_zoom(angle_delta, cursor_pos):
             return
         self.zoom_at(angle_delta, cursor_pos)
@@ -2880,16 +2940,23 @@ class ImageViewer(QMainWindow):
         self.zoom_factor = new_zoom
 
         if self.wheel_anchor is None:
-            # remember what is under the cursor, in the coordinates of what is
-            # currently rendered; later steps in the same burst reuse this anchor
-            h_bar = self.scroll_area.horizontalScrollBar()
-            v_bar = self.scroll_area.verticalScrollBar()
-            self.wheel_anchor = (
-                cursor_pos,
-                h_bar.value() + cursor_pos.x(),
-                v_bar.value() + cursor_pos.y(),
-                old_zoom,
-            )
+            # the cursor position and what is under it, as a fraction of the picture
+            # (outside 0..1 is background); a burst of steps shares it
+            # zooming out ignores the mouse and works from the middle of the view
+            zooming_out = angle_delta < 0
+            if zooming_out:
+                cursor_pos = self.scroll_area.viewport().rect().center()
+            point = self.image_label.to_fraction(cursor_pos - self.image_label.pos()) or (0.5, 0.5)
+            at = [cursor_pos.x(), cursor_pos.y()]
+            if not zooming_out:
+                # over a black bar: hold the nearest edge of the picture instead,
+                # so zooming in never makes a bar grow
+                size = self.image_label.displayed_size()
+                inside = [min(1.0, max(0.0, f)) for f in point]
+                at = [a + (i - f) * length for a, i, f, length in
+                      zip(at, inside, point, (size.width(), size.height()))]
+                point = inside
+            self.wheel_anchor = (at, point, zooming_out)
 
         self.smooth_zoom_timer.stop()
         if not self.wheel_render_timer.isActive():
@@ -2900,17 +2967,8 @@ class ImageViewer(QMainWindow):
         self.wheel_anchor = None
         if anchor is None or not self.is_custom_zoom or not self.base_image or self.base_image.isNull():
             return
-        cursor_pos, content_x, content_y, rendered_zoom = anchor
-
-        h_bar = self.scroll_area.horizontalScrollBar()
-        v_bar = self.scroll_area.verticalScrollBar()
-
-        ratio = self.zoom_factor / rendered_zoom
-
+        self.zoom_anchor = anchor
         self.update_image_display(smooth=False)
-
-        h_bar.setValue(int(content_x * ratio - cursor_pos.x()))
-        v_bar.setValue(int(content_y * ratio - cursor_pos.y()))
 
         self.smooth_zoom_timer.start(150)
 
@@ -2955,9 +3013,8 @@ class ImageViewer(QMainWindow):
         self.reposition_osd()
         self.reposition_progress_bar()
         self.reposition_pending_indicator()
-        if not self.is_custom_zoom:
-            self.update_image_display(smooth=False)
-            self.smooth_zoom_timer.start(120)
+        self.update_image_display(smooth=False)   # zoomed views need new scroll limits too
+        self.smooth_zoom_timer.start(120)
 
 
 if __name__ == "__main__":
