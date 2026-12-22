@@ -24,6 +24,8 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QStyle,
+    QStyleOptionSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -668,6 +670,10 @@ class ImageCanvas(QLabel):
         self.is_panning = False
         self.pan_start_pos = QPoint()
         self.selection_start_pos = QPoint()
+        # the two dragged corners as fractions of the picture, so the selection
+        # stays on the same pixels when the picture is redrawn at another size
+        self.selection_anchor = None
+        self.selection_end = None
         # zoomed-in view: the picture is not turned into a giant pixmap; only the
         # exposed part is scaled and painted straight from the source image
         self.virtual_image = None
@@ -868,6 +874,10 @@ class ImageCanvas(QLabel):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            # a left click drops the selection (and still starts a pan)
+            self.is_selecting = False
+            if not self.selection_rect.isNull():
+                self.clear_selection()
             self.is_panning = True
             self.pan_start_pos = event.globalPosition().toPoint()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -875,6 +885,8 @@ class ImageCanvas(QLabel):
             self.is_selecting = True
             self.selection_start_pos = event.position().toPoint()
             self.selection_rect = QRect(self.selection_start_pos, self.selection_start_pos)
+            self.selection_anchor = self.to_fraction(self.selection_start_pos)
+            self.selection_end = self.selection_anchor
             self.update()
 
     def mouseMoveEvent(self, event):
@@ -892,7 +904,32 @@ class ImageCanvas(QLabel):
                 )
         elif self.is_selecting:
             current_pos = event.position().toPoint()
+            self.selection_end = self.to_fraction(current_pos)
             self.set_selection_rect(QRect(self.selection_start_pos, current_pos).normalized())
+
+    def picture_origin(self, size):
+        return (self.width() - size.width()) // 2, (self.height() - size.height()) // 2
+
+    def to_fraction(self, pos):
+        size = self.displayed_size()
+        if size.isEmpty():
+            return None
+        ox, oy = self.picture_origin(size)
+        return (pos.x() - ox) / size.width(), (pos.y() - oy) / size.height()
+
+    def sync_selection(self):
+        """Move the selection along after the picture changed size."""
+        size = self.displayed_size()
+        if self.selection_rect.isNull() or size.isEmpty() or self.selection_anchor is None:
+            return
+        ox, oy = self.picture_origin(size)
+        start, end = (
+            QPoint(round(ox + fx * size.width()), round(oy + fy * size.height()))
+            for fx, fy in (self.selection_anchor, self.selection_end)
+        )
+        self.selection_start_pos = start
+        self.selection_rect = QRect(start, end).normalized()
+        self.update()
 
     def set_selection_rect(self, new_rect):
         # repaint only the area the rubber band touched, not the whole canvas
@@ -907,6 +944,7 @@ class ImageCanvas(QLabel):
         elif event.button() == Qt.MouseButton.RightButton:
             self.is_selecting = False
             current_pos = event.position().toPoint()
+            self.selection_end = self.to_fraction(current_pos)
             self.set_selection_rect(QRect(self.selection_start_pos, current_pos).normalized())
 
     def paintEvent(self, event):
@@ -931,6 +969,7 @@ class ImageCanvas(QLabel):
 
     def clear_selection(self):
         self.selection_rect = QRect()
+        self.selection_anchor = self.selection_end = None
         self.update()
 
 
@@ -1019,6 +1058,7 @@ class ImageViewer(QMainWindow):
         self.sharpen_source = None
 
         self._was_fullscreen = False
+        self.edge_drag = None   # (scrollbar, grab offset) while a thumb is dragged by edge_scroll_event
 
         self.init_ui()
         self.apply_initial_theme()
@@ -1379,7 +1419,8 @@ class ImageViewer(QMainWindow):
                 min-height: 20px;
                 margin: 0px;
             }}
-            QScrollBar::handle:vertical:hover {{
+            QScrollBar::handle:vertical:hover,
+            QScrollBar[edgeHover="true"]::handle:vertical {{
                 background: {SLIDER_HOVER_COLOR};
             }}
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
@@ -1404,7 +1445,8 @@ class ImageViewer(QMainWindow):
                 min-width: 20px;
                 margin: 0px;
             }}
-            QScrollBar::handle:horizontal:hover {{
+            QScrollBar::handle:horizontal:hover,
+            QScrollBar[edgeHover="true"]::handle:horizontal {{
                 background: {SLIDER_HOVER_COLOR};
             }}
             QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
@@ -1429,12 +1471,134 @@ class ImageViewer(QMainWindow):
             "QWidget#controlsWidget { background-color: #181818; }"
         )
 
+    # ------------------------------------------------------------------ edge scrollbar grab
+    # On some Wayland compositors the pointer on the last screen column / row is reported as
+    # x == width() (y == height()), just outside the window, so the scrollbar never gets it.
+    # So pointer events are judged by geometry on the raw window event, before Qt picks a
+    # widget: a press on a scrollbar, or up to 2 px past a flush outer edge, starts a thumb
+    # drag that is driven here.
+
+    def scrollbar_pos(self, bar, global_pos):
+        origin = bar.mapToGlobal(QPoint(0, 0))
+        return QPoint(int(global_pos.x() - origin.x()), int(global_pos.y() - origin.y()))
+
+    def is_over_scrollbar(self, bar, pos):
+        if not bar.isVisible():
+            return False
+        # extra reach only where the bar really touches the window edge
+        end = bar.mapTo(self, QPoint(bar.width(), bar.height()))
+        right = 2 if end.x() >= self.width() - 2 else 0
+        bottom = 2 if end.y() >= self.height() - 2 else 0
+        return 0 <= pos.x() < bar.width() + right and 0 <= pos.y() < bar.height() + bottom
+
+    def scrollbar_geometry(self, bar):
+        """(handle rect, groove rect, style option) of a scrollbar."""
+        opt = QStyleOptionSlider()
+        opt.initFrom(bar)
+        opt.orientation = bar.orientation()
+        opt.minimum = bar.minimum()
+        opt.maximum = bar.maximum()
+        opt.sliderPosition = bar.sliderPosition()
+        opt.sliderValue = bar.value()
+        opt.singleStep = bar.singleStep()
+        opt.pageStep = bar.pageStep()
+        opt.upsideDown = bar.invertedAppearance()
+        opt.rect = bar.rect()
+        style, control = bar.style(), QStyle.ComplexControl.CC_ScrollBar
+        handle = style.subControlRect(control, opt, QStyle.SubControl.SC_ScrollBarSlider, bar)
+        groove = style.subControlRect(control, opt, QStyle.SubControl.SC_ScrollBarGroove, bar)
+        return handle, (bar.rect() if groove.isEmpty() else groove), opt
+
+    def drive_scrollbar(self, global_pos):
+        bar, offset = self.edge_drag
+        handle, groove, opt = self.scrollbar_geometry(bar)
+        pos = self.scrollbar_pos(bar, global_pos)
+        if bar.orientation() == Qt.Orientation.Vertical:
+            value_pos = pos.y() - offset - groove.top()
+            span = groove.height() - handle.height()
+        else:
+            value_pos = pos.x() - offset - groove.left()
+            span = groove.width() - handle.width()
+        bar.setValue(QStyle.sliderValueFromPosition(
+            bar.minimum(), bar.maximum(), value_pos, max(1, span), opt.upsideDown))
+
+    def set_edge_hover(self, bar, on):
+        if bool(bar.property("edgeHover")) == on:
+            return
+        bar.setProperty("edgeHover", on)   # read by the stylesheet
+        bar.style().unpolish(bar)
+        bar.style().polish(bar)
+        bar.update()
+
+    def update_edge_hover(self, global_pos):
+        for bar in (self.scroll_area.verticalScrollBar(), self.scroll_area.horizontalScrollBar()):
+            on = self.edge_drag is not None and self.edge_drag[0] is bar
+            if not on and global_pos is not None:
+                pos = self.scrollbar_pos(bar, global_pos)
+                if self.is_over_scrollbar(bar, pos):
+                    handle = self.scrollbar_geometry(bar)[0]
+                    if bar.orientation() == Qt.Orientation.Vertical:
+                        on = handle.top() <= pos.y() <= handle.bottom()
+                    else:
+                        on = handle.left() <= pos.x() <= handle.right()
+            self.set_edge_hover(bar, on)
+
+    def end_edge_drag(self):
+        if self.edge_drag is not None:
+            self.edge_drag[0].setSliderDown(False)
+            self.edge_drag = None
+
+    def edge_scroll_event(self, event):
+        """Handle a raw window event; True if it was consumed by a scrollbar drag."""
+        kind = event.type()
+        if kind == QEvent.Type.Leave:
+            self.update_edge_hover(None)
+            return False
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+                return False
+            for bar in (self.scroll_area.verticalScrollBar(), self.scroll_area.horizontalScrollBar()):
+                pos = self.scrollbar_pos(bar, event.globalPosition())
+                if not self.is_over_scrollbar(bar, pos):
+                    continue
+                handle = self.scrollbar_geometry(bar)[0]
+                if bar.orientation() == Qt.Orientation.Vertical:
+                    at, start, length = pos.y(), handle.top(), handle.height()
+                else:
+                    at, start, length = pos.x(), handle.left(), handle.width()
+                # on the thumb: no jump; elsewhere: centre the thumb under the pointer
+                offset = at - start if start <= at < start + length else length // 2
+                self.edge_drag = (bar, offset)
+                bar.setSliderDown(True)
+                self.drive_scrollbar(event.globalPosition())
+                self.update_edge_hover(event.globalPosition())
+                return True
+        elif kind == QEvent.Type.MouseMove:
+            if self.edge_drag is not None:
+                if event.buttons() & Qt.MouseButton.LeftButton:
+                    self.drive_scrollbar(event.globalPosition())
+                    return True
+                self.end_edge_drag()   # the release was missed
+            self.update_edge_hover(event.globalPosition())
+        elif kind == QEvent.Type.MouseButtonRelease:
+            if self.edge_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+                self.end_edge_drag()
+                self.update_edge_hover(event.globalPosition())
+                return True
+        return False
+
     def eventFilter(self, source, event):
         if event.type() == QEvent.Type.MouseButtonPress:
             if event.button() == Qt.MouseButton.MiddleButton:
                 self.toggle_fullscreen()
                 return True
-        elif event.type() == QEvent.Type.KeyPress:
+
+        if source == self.windowHandle() and self.edge_scroll_event(event):
+            return True
+
+        if event.type() == QEvent.Type.KeyPress:
             # let menus and modal dialogs (file dialog etc.) have their own keys
             if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
                 return False
@@ -2266,6 +2430,10 @@ class ImageViewer(QMainWindow):
                 QTimer.singleShot(0, self.run_pending_actions)
 
     def update_image_display(self, smooth=True):
+        self.redraw_image(smooth)
+        self.image_label.sync_selection()
+
+    def redraw_image(self, smooth):
         self.fit_token += 1   # any background smoothing started earlier is now outdated
         if self.preview_image is not None:
             # full image still decoding: fit the quick preview into the window (it is small)
