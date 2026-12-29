@@ -1,7 +1,8 @@
-#sudo pacman -S python python-pillow python-pyqt6 glib2 python-pillow-heif python-pillow-jpegxl-plugin
+#sudo pacman -S python python-pillow python-pyqt6 glib2 qt6-svg python-pillow-heif python-pillow-jpegxl-plugin
 #NEED TO INSTALL THESE ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-# (glib2 provides gio, used for the trash feature; the last two are optional: HEIC / HEIF and JPEG XL support,
-#  picked up automatically when installed)
+# (glib2 provides gio, used for the trash feature; qt6-svg and the last two are optional: SVG, HEIC / HEIF
+#  and JPEG XL support, picked up automatically when installed. QtSvg is imported lazily, only when a
+#  folder actually contains an SVG, so it costs nothing at startup otherwise)
 
 import math
 import os
@@ -75,6 +76,18 @@ PREVIEW_COLOR = "#e8891a"        # progress bar colour while the preview itself 
 PREVIEW_THREADS = 2
 PREVIEW_CACHE_AHEAD = 12
 PREVIEW_CACHE_BEHIND = 3
+
+# SVG is vector, so it is rasterised once when loaded (see open_svg) and from then
+# on treated exactly like a PNG: zoom, crop, rotate, sharpen, cache and slideshow
+# need no special cases. The raster's long edge is at least SVG_RENDER_LONG_EDGE
+# (a 24 px icon fit to the window would otherwise be mush, and zoom stops at 1:1
+# of the raster), while an SVG that asks for more than that keeps its own size,
+# up to SVG_RENDER_MAX_LONG_EDGE. Raise the first one on a 4K screen; the cost is
+# memory (a square 2560 raster is ~26 MB, twice over: QImage + PIL twin) and the
+# time QtSvg spends painting neighbours into the cache.
+SVG_RENDER_LONG_EDGE = 2560
+SVG_RENDER_MAX_LONG_EDGE = 8192
+SVG_EXTENSIONS = (".svg", ".svgz", ".svg.gz")
 
 HINT_DELAY_MS = 1000           # hover time before a button's description shows in the OSD
 
@@ -172,6 +185,8 @@ def decode_preview(image_path, on_start=None, on_progress=None, is_stale=None):
     """1/8-size RGB PIL image of a big JPEG, or None if the file doesn't qualify
     (not a JPEG, below PREVIEW_MIN_PIXELS, or draft decoding not possible).
     The size test only looks at the header, so it costs next to nothing."""
+    if is_svg_path(image_path):
+        return None   # vector: no draft decode, and rasterising it is the full load anyway
     from PIL import Image
 
     def tick(pct):
@@ -273,6 +288,34 @@ def register_optional_plugins():
             pass
 
 
+def is_svg_path(path):
+    return path.lower().endswith(SVG_EXTENSIONS)
+
+
+_svg_supported = None
+_svg_supported_lock = threading.Lock()
+
+
+def svg_supported():
+    """Whether QtSvg can be imported, probed lazily and only once.
+
+    The PyQt6 bindings for it are always there, but the library itself is a
+    separate package (qt6-svg on Arch). Nothing calls this at startup: the
+    folder scan calls it only when a folder actually contains an SVG (see
+    FolderScanWorker), so opening the app, or a JPEG in an SVG-free folder,
+    never imports QtSvg. Without qt6-svg, .svg files are then simply not
+    listed, like HEIC without pillow-heif."""
+    global _svg_supported
+    with _svg_supported_lock:
+        if _svg_supported is None:
+            try:
+                from PyQt6.QtSvg import QSvgRenderer  # noqa: F401
+                _svg_supported = True
+            except Exception:
+                _svg_supported = False
+        return _svg_supported
+
+
 def supported_image_extensions():
     """Every file extension this Pillow can open, as a tuple of lower-case ".ext" strings.
     Pillow's plugins register themselves on Image.init(), so whatever formats this install
@@ -297,6 +340,11 @@ def supported_image_extensions():
             if fmt in Image.OPEN and fmt not in skip
         }
         found.add(".mpo")             # multi-picture JPEG: opened through the JPEG plugin
+        # SVG is not a Pillow format (rasterised by QtSvg, see open_svg) and is
+        # listed optimistically: probing QtSvg here would import it on every
+        # startup. The folder scan drops these again if a folder contains an
+        # SVG but qt6-svg is missing.
+        found.update(SVG_EXTENSIONS)
         _extensions = tuple(sorted(found))
     return _extensions
 
@@ -321,6 +369,83 @@ def to_displayable(pil_img):
     except Exception:
         pass   # leave it as is; the usual conversion afterwards may still cope
     return pil_img
+
+
+def svg_render_size(doc_w, doc_h):
+    """Raster size for an SVG document of doc_w x doc_h (its width/height, or its
+    viewBox where those are missing / percentages). Aspect ratio is kept; see
+    SVG_RENDER_LONG_EDGE for the sizing policy."""
+    if doc_w <= 0 or doc_h <= 0:
+        doc_w, doc_h = 300, 150   # the size browsers give a size-less SVG
+    long_edge = max(doc_w, doc_h)
+    target = min(max(long_edge, SVG_RENDER_LONG_EDGE), SVG_RENDER_MAX_LONG_EDGE)
+    scale = target / long_edge
+    return max(1, round(doc_w * scale)), max(1, round(doc_h * scale))
+
+
+def open_svg(image_path):
+    """Parse an SVG, without painting it yet: (renderer, doc_w, doc_h, out_w, out_h).
+    Split from rasterise_svg so the cache worker can check its memory budget
+    against out_w x out_h before paying for the paint, exactly like it checks a
+    raster file's header before decoding it. Raises RuntimeError if qt6-svg
+    is missing, ValueError if QtSvg can't make sense of the file."""
+    if not svg_supported():
+        raise RuntimeError("SVG support needs the qt6-svg package")
+    from PyQt6.QtCore import QByteArray
+    from PyQt6.QtSvg import QSvgRenderer
+
+    renderer = QSvgRenderer()
+    with open(image_path, "rb") as f:
+        gzipped = f.read(2) == b"\x1f\x8b"   # .svgz / .svg.gz, whatever the name says
+    if gzipped:
+        import gzip
+        with gzip.open(image_path, "rb") as f:
+            loaded = renderer.load(QByteArray(f.read()))
+        # (loaded from memory, so relative references to other files won't resolve;
+        #  a plain .svg is loaded by name below and keeps them)
+    else:
+        loaded = renderer.load(image_path)
+    if not loaded or not renderer.isValid():
+        raise ValueError("QtSvg could not parse this SVG file")
+
+    size = renderer.defaultSize()   # width/height, or the viewBox size where missing
+    doc_w, doc_h = size.width(), size.height()
+    if doc_w <= 0 or doc_h <= 0:
+        view_box = renderer.viewBoxF()   # e.g. width="100%" height="100%"
+        doc_w, doc_h = view_box.width(), view_box.height()
+    out_w, out_h = svg_render_size(doc_w, doc_h)
+    return renderer, doc_w, doc_h, out_w, out_h
+
+
+def rasterise_svg(renderer, doc_w, doc_h, out_w, out_h):
+    """Paint a parsed SVG (open_svg) into (QImage, PIL image), both RGBA and
+    transparent where the SVG paints nothing. Runs in the worker threads:
+    QSvgRenderer is reentrant and QPainter may paint on a QImage off the GUI
+    thread, as long as each renderer stays in the thread that made it."""
+    from PIL import Image
+
+    qimage = QImage(out_w, out_h, QImage.Format.Format_RGBA8888)
+    if qimage.isNull():
+        raise MemoryError(f"could not allocate {out_w} x {out_h} raster for SVG")
+    qimage.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(qimage)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        renderer.render(painter, QRectF(0, 0, out_w, out_h))
+    finally:
+        painter.end()
+
+    # PIL twin, copied out of the QImage (bytesPerLine can pad each row)
+    ptr = qimage.bits()
+    ptr.setsize(qimage.sizeInBytes())
+    pil_img = Image.frombuffer(
+        "RGBA", (out_w, out_h), memoryview(ptr), "raw", "RGBA", qimage.bytesPerLine(), 1
+    ).copy()
+    if doc_w > 0 and doc_h > 0:
+        pil_img.info["svg_size"] = (doc_w, doc_h)   # for the info OSD; edits keep it
+    return qimage, pil_img
 
 
 class MainImageWorker(QObject):
@@ -369,26 +494,38 @@ class MainImageWorker(QObject):
                 if stale():
                     return
 
-            with open(image_path, "rb") as f:
-                def decode_tick(pct):
-                    if stale():
-                        raise Superseded()   # user moved on: stop decoding right now
-                    emit(request_id, pct * 55 // 100)
+            qimage = None
+            if is_svg_path(image_path):
+                # no decode progress to report: parsing + painting is one opaque
+                # QtSvg call each, so the bar just jumps in two steps
+                emit(request_id, 20)
+                renderer, doc_w, doc_h, out_w, out_h = open_svg(image_path)
+                if stale():
+                    return
+                qimage, pil_img = rasterise_svg(renderer, doc_w, doc_h, out_w, out_h)
+            else:
+                with open(image_path, "rb") as f:
+                    def decode_tick(pct):
+                        if stale():
+                            raise Superseded()   # user moved on: stop decoding right now
+                        emit(request_id, pct * 55 // 100)
 
-                pf = ProgressFile(f, os.path.getsize(image_path), decode_tick)
-                with Image.open(pf) as img:
-                    pf.counting = True
-                    img.load()
-                    pil_img = to_displayable(img.copy())
+                    pf = ProgressFile(f, os.path.getsize(image_path), decode_tick)
+                    with Image.open(pf) as img:
+                        pf.counting = True
+                        img.load()
+                        pil_img = to_displayable(img.copy())
             emit(request_id, 65)
 
             if rotation_angle != 0:
                 pil_img = pil_img.rotate(-rotation_angle, expand=True)
+                qimage = None   # the raster above is unrotated; rebuild it below
                 emit(request_id, 72)
 
             emit(request_id, 82)
 
-            qimage = pil_to_qimage(pil_img)
+            if qimage is None:
+                qimage = pil_to_qimage(pil_img)
             emit(request_id, 93)
 
             self.finished.emit(request_id, qimage, pil_img, "")
@@ -411,10 +548,36 @@ class CacheWorker(QObject):
                 raise Superseded()
         return check
 
+    def budget_allows(self, image_path, need, free_bytes, reclaimable_bytes):
+        """True if need bytes fit the cache budget as-is. If not, asks the viewer
+        to free lower-priority images (or tells it to stop caching) and is False."""
+        if need <= free_bytes:
+            return True
+        if need <= free_bytes + reclaimable_bytes:
+            # fits if less important cached images are dropped first
+            self.cache_needs_room.emit(image_path, need)
+        else:
+            self.cache_finished.emit(image_path, QImage(), None)
+        return False
+
     @pyqtSlot(str, object, object)
     def preload_image(self, image_path, free_bytes, reclaimable_bytes):
         try:
             from PIL import Image
+
+            if is_svg_path(image_path):
+                renderer, doc_w, doc_h, out_w, out_h = open_svg(image_path)
+                # same budget check as below, from the size it will be painted at:
+                # RGBA QImage + PIL twin, plus the copy made while converting
+                if not self.budget_allows(image_path, out_w * out_h * 12,
+                                          free_bytes, reclaimable_bytes):
+                    return
+                wanted = self.wanted_paths
+                if wanted is not None and image_path not in wanted:
+                    return   # painting can't be aborted halfway, so check before it
+                qimage, pil_img = rasterise_svg(renderer, doc_w, doc_h, out_w, out_h)
+                self.cache_finished.emit(image_path, qimage, pil_img)
+                return
 
             with open(image_path, "rb") as f:
                 pf = ProgressFile(f, os.path.getsize(image_path), self.check_wanted(image_path))
@@ -424,12 +587,7 @@ class CacheWorker(QObject):
                     bands = len(img.getbands())
                     # RGBA QImage + PIL image, plus the second PIL copy that exists while decoding
                     need = w * h * (4 + 2 * bands)
-                    if need > free_bytes:
-                        if need <= free_bytes + reclaimable_bytes:
-                            # fits if less important cached images are dropped first
-                            self.cache_needs_room.emit(image_path, need)
-                        else:
-                            self.cache_finished.emit(image_path, QImage(), None)
+                    if not self.budget_allows(image_path, need, free_bytes, reclaimable_bytes):
                         return
                     pf.counting = True
                     img.load()
@@ -553,9 +711,20 @@ class FolderScanWorker(QObject):
         if not extensions:
             extensions = supported_image_extensions()   # imports Pillow here, not on the GUI thread
         image_files = []
+        saw_svg = False
         for f in sorted(all_files):
-            if f.lower().endswith(extensions):
+            lower = f.lower()
+            if lower.endswith(extensions):
+                saw_svg = saw_svg or lower.endswith(SVG_EXTENSIONS)
                 image_files.append(os.path.normpath(os.path.join(folder_path, f)))
+
+        if saw_svg and not svg_supported():
+            # The first moment QtSvg is imported, and only because this folder
+            # contains an SVG. Without qt6-svg they are dropped, except an
+            # explicitly selected one: that stays, so trying to load it can
+            # say what is missing instead of silently showing something else.
+            image_files = [p for p in image_files
+                           if not is_svg_path(p) or p == selected_file]
 
         if selected_file in image_files:
             index = image_files.index(selected_file)
@@ -1859,6 +2028,11 @@ class ImageViewer(QMainWindow):
         has_images = len(self.image_files) > 0 and 0 <= self.current_index < len(self.image_files)
         is_slideshow = self.slideshow_timer.isActive()
 
+        if has_images:
+            svg = is_svg_path(self.image_files[self.current_index])
+            self.btn_save.set_tip("Save PNG copy next to the SVG  (S)" if svg
+                                  else "Save over original  (S)")
+
         self.btn_open.setEnabled(True)
         self.btn_prev.setEnabled(has_images)
         self.btn_next.setEnabled(has_images)
@@ -1893,15 +2067,26 @@ class ImageViewer(QMainWindow):
             from PIL import Image
 
             file_size_bytes = os.path.getsize(image_path)
-            file_size_mb = file_size_bytes / (1024 * 1024)
-            
+            if file_size_bytes < 1024 * 1024:
+                size_text = f"{file_size_bytes / 1024:.1f} KB"
+            else:
+                size_text = f"{file_size_bytes / (1024 * 1024):.2f} MB"
+
             if self.current_pil_image:
                 width, height = self.current_pil_image.size
+            elif is_svg_path(image_path):
+                width = height = None   # still rasterising; PIL can't open it for a header
             else:
                 with Image.open(image_path) as img:
                     width, height = img.size
 
-            info_text = f"{self.position_text()}\nResolution: {width} × {height} px  |  Size: {file_size_mb:.2f} MB"
+            if is_svg_path(image_path):
+                doc = self.current_pil_image.info.get("svg_size") if self.current_pil_image else None
+                doc_text = f"SVG {doc[0]:g} × {doc[1]:g} (vector)" if doc else "SVG (vector)"
+                rendered = f"  |  rendered {width} × {height} px" if width else ""
+                info_text = f"{self.position_text()}\n{doc_text}{rendered}  |  Size: {size_text}"
+            else:
+                info_text = f"{self.position_text()}\nResolution: {width} × {height} px  |  Size: {size_text}"
             self.show_osd(info_text, duration=3000)
         except Exception as e:
             self.show_osd(f"Could not load image info:\n{str(e)}", duration=2000)
@@ -2058,6 +2243,8 @@ class ImageViewer(QMainWindow):
             folder_path = os.path.dirname(path)
             selected_file = path
         else:
+            # say so instead of opening empty with no hint why
+            self.show_osd(f"Could not open:\n{path}", duration=6000)
             return
         self.scan_folder(folder_path, selected_file)
 
@@ -2724,7 +2911,42 @@ class ImageViewer(QMainWindow):
             return
 
         current_path = self.image_files[self.current_index]
-        
+
+        if is_svg_path(current_path):
+            # Saving must never replace the vector original with raster bytes
+            # named .svg. Write the (possibly cropped / rotated / sharpened)
+            # raster next to it as a PNG instead, under a name that isn't taken.
+            try:
+                stem = current_path
+                for ext in SVG_EXTENSIONS:
+                    if stem.lower().endswith(ext):
+                        stem = stem[:-len(ext)]
+                        break
+                copy_path = stem + ".png"
+                if os.path.exists(copy_path):
+                    copy_path = stem + "_edited.png"
+                    n = 2
+                    while os.path.exists(copy_path):
+                        copy_path = f"{stem}_edited{n}.png"
+                        n += 1
+                self.current_pil_image.save(copy_path)   # PNG, transparency kept
+            except Exception as e:
+                self.show_osd(f"Failed to save PNG copy:\n{str(e)}", duration=3000)
+                return
+            self.image_cache.pop(copy_path, None)
+            self.forget_preview(copy_path)
+            if copy_path not in self.image_files:
+                # list it where a rescan would put it, so the arrows reach it;
+                # the SVG itself stays on screen, untouched
+                import bisect
+                at = bisect.bisect(self.image_files, copy_path)
+                self.image_files.insert(at, copy_path)
+                if at <= self.current_index:
+                    self.current_index += 1
+            self.show_osd(f"Saved PNG copy: {os.path.basename(copy_path)}\n(SVG untouched)",
+                          duration=2500)
+            return
+
         no_alpha_formats = (".jpg", ".jpeg", ".bmp")
         save_img = self.current_pil_image
         if current_path.lower().endswith(no_alpha_formats):
